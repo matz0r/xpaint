@@ -160,6 +160,14 @@ impl Document {
         self.texture = None;
     }
 
+    /// Rotates the whole image 90° clockwise and clears the selection.
+    pub fn rotate_clockwise(&mut self) {
+        self.record("Rotate");
+        self.selection = None;
+        self.image = image::imageops::rotate90(&self.image);
+        self.texture = None;
+    }
+
     /// Alpha-blends `overlay` onto the image with its top left corner at (`x`, `y`),
     /// as one undoable edit named `label`. Parts outside the image are clipped.
     pub fn draw_overlay(&mut self, label: &'static str, overlay: &RgbaImage, x: i64, y: i64) {
@@ -372,6 +380,23 @@ mod tests {
         assert_eq!((d.width(), d.height()), (20, 20));
         assert_eq!(d.selection, None);
         assert_eq!(d.redo(), None);
+    }
+
+    #[test]
+    fn rotate_turns_image_clockwise() {
+        let mut d = doc(100, 50);
+        d.select_between((10.0, 5.0), (30.0, 25.0));
+        let before = d.image.clone();
+        d.rotate_clockwise();
+        assert_eq!((d.width(), d.height()), (50, 100));
+        // The top left pixel ends up at the top right, the bottom left at the top left.
+        assert_eq!(d.image.get_pixel(49, 0), before.get_pixel(0, 0));
+        assert_eq!(d.image.get_pixel(0, 0), before.get_pixel(0, 49));
+        assert_eq!(d.selection, None);
+
+        assert_eq!(d.undo(), Some("Rotate"));
+        assert_eq!(d.image, before);
+        assert!(d.selection.is_some(), "undo restores the selection");
     }
 
     #[test]

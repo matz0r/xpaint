@@ -8,7 +8,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-cargo build --release
+./build-local.sh
 if [ "${1:-}" = "uninstall" ]; then
     target/release/xpaint --uninstall
 else

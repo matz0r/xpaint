@@ -36,6 +36,7 @@ const SAVE_ICON: ImageSource = egui::include_image!("../assets/icons/save.svg");
 const UNDO_ICON: ImageSource = egui::include_image!("../assets/icons/undo.svg");
 const REDO_ICON: ImageSource = egui::include_image!("../assets/icons/redo.svg");
 const CROP_ICON: ImageSource = egui::include_image!("../assets/icons/crop.svg");
+const ROTATE_ICON: ImageSource = egui::include_image!("../assets/icons/rotate.svg");
 const ABOUT_ICON: ImageSource = egui::include_image!("../assets/icons/about.svg");
 const FIT_ICON: ImageSource = egui::include_image!("../assets/icons/fit.svg");
 const ACTUAL_SIZE_ICON: ImageSource = egui::include_image!("../assets/icons/actual-size.svg");
@@ -65,6 +66,7 @@ const ACTUAL_SIZE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::
 // Same shortcuts paint.net uses for "Crop to Selection" and "Deselect All".
 const CROP_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X);
+const ROTATE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
 const DESELECT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
 const UNDO_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
@@ -625,6 +627,9 @@ impl XPaintApp {
         if ctx.input_mut(|i| i.consume_shortcut(&CROP_SHORTCUT)) {
             self.crop();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&ROTATE_SHORTCUT)) {
+            self.rotate();
+        }
         // Ctrl+Shift+Z first: egui ignores the extra Shift when matching Ctrl+Z.
         let redo = ctx.input_mut(|i| {
             i.consume_shortcut(&REDO_ALT_SHORTCUT) || i.consume_shortcut(&REDO_SHORTCUT)
@@ -664,6 +669,21 @@ impl XPaintApp {
         doc.crop_to_selection();
         let text = format!(
             "Cropped {} to {} × {} px",
+            doc.name,
+            doc.width(),
+            doc.height()
+        );
+        self.info(text);
+    }
+
+    fn rotate(&mut self) {
+        self.commit_floating();
+        let Some(doc) = self.documents.get_mut(self.active) else {
+            return;
+        };
+        doc.rotate_clockwise();
+        let text = format!(
+            "Rotated {} 90° clockwise to {} × {} px",
             doc.name,
             doc.width(),
             doc.height()
@@ -928,6 +948,8 @@ impl XPaintApp {
                 };
                 let save_as_tip = format!("Save as… ({})", shortcut(&SAVE_AS_SHORTCUT));
                 let crop_tip = format!("Crop image to selection ({})", shortcut(&CROP_SHORTCUT));
+                let rotate_tip =
+                    format!("Rotate image 90° clockwise ({})", shortcut(&ROTATE_SHORTCUT));
                 let copy_tip = format!(
                     "Copy selection to clipboard ({})\nCopies the whole image when nothing is selected",
                     shortcut(&COPY_SHORTCUT)
@@ -963,6 +985,9 @@ impl XPaintApp {
                 };
                 if icon_button(ui, CROP_ICON, can_crop, &crop_tip).clicked() {
                     self.crop();
+                }
+                if icon_button(ui, ROTATE_ICON, has_image, &rotate_tip).clicked() {
+                    self.rotate();
                 }
             },
         );
@@ -2683,6 +2708,33 @@ mod tests {
             frame(&mut app, &ctx, vec![key(tool.key(), true)]);
             assert_eq!(app.tool, tool);
         }
+    }
+
+    #[test]
+    fn ctrl_r_rotates_without_switching_tool() {
+        let ctx = egui::Context::default();
+        let mut app = XPaintApp::with_context(&ctx, Vec::new());
+        app.add_document(Document::new("img", RgbaImage::new(30, 20)));
+        let ctrl_r = Event::Key {
+            key: Key::R,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::ModifiersChanged(Modifiers::COMMAND), ctrl_r],
+        );
+        let doc = &app.documents[0];
+        assert_eq!((doc.width(), doc.height()), (20, 30));
+        assert_eq!(doc.undo_label(), Some("Rotate"));
+        assert_ne!(
+            app.tool,
+            Tool::Rectangle,
+            "Ctrl+R is not the R tool shortcut"
+        );
     }
 
     /// Frame time while painting a long brush stroke over a full HD image.

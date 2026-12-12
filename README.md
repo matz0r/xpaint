@@ -65,7 +65,7 @@ setting yet: install the new download once that way.
 
 - **Tabs** for working on several images at once
 - **Paste from clipboard** straight into a new image, which suits screenshots
-- **Select and crop**
+- **Select and crop**, rotate 90° clockwise
 - **Drawing tools:** brush, arrow, rectangle, ellipse and text, with adjustable color, line width, font size and bold; rectangles and ellipses support an optional fill with its own color
 - **Shapes and text stay editable** until you move on. Move them with the mouse or arrow keys, change their color or size, or delete them.
 - **Undo / redo** for every edit
@@ -119,6 +119,7 @@ Most shortcuts are the same as in paint.net.
 | Undo                       | Ctrl+Z                   |
 | Redo                       | Ctrl+Y or Ctrl+Shift+Z   |
 | Crop to selection          | Ctrl+Shift+X             |
+| Rotate 90° clockwise       | Ctrl+R                   |
 | Deselect                   | Ctrl+D or Esc            |
 | Zoom to fit window         | Ctrl+B                   |
 | Zoom to 100%               | Ctrl+0                   |
