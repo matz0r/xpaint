@@ -124,6 +124,7 @@ Most shortcuts are the same as in paint.net.
 | Zoom to fit window         | Ctrl+B                   |
 | Zoom to 100%               | Ctrl+0                   |
 | Zoom in / out              | Ctrl + mouse wheel       |
+| Pan a zoomed image         | Right-click and drag     |
 | Close tab                  | Middle-click the tab     |
 
 ## Development

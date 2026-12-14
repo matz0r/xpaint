@@ -1602,7 +1602,7 @@ impl XPaintApp {
         let mut finish_drawing = false;
         let mut commit_previous_shape = false;
 
-        // Dragging the mouse selects, so the scroll area must not scroll on drag.
+        // Handle drags on the canvas so only the right button pans.
         let scroll_source = egui::scroll_area::ScrollSource {
             scroll_bar: true,
             mouse_wheel: true,
@@ -1611,6 +1611,7 @@ impl XPaintApp {
         egui::ScrollArea::both()
             .auto_shrink(false)
             .scroll_source(scroll_source)
+            .animated(false)
             .show(ui, |ui| {
                 // Center the image when it is smaller than the viewport.
                 let available = ui.available_size();
@@ -1625,6 +1626,16 @@ impl XPaintApp {
                     )
                 };
                 match tool {
+                    _ if response.dragged_by(egui::PointerButton::Secondary) => {
+                        // Include movement before egui crossed the drag threshold.
+                        let delta = if response.drag_started() {
+                            response.total_drag_delta().unwrap_or_default()
+                        } else {
+                            response.drag_delta()
+                        };
+                        ui.scroll_with_delta(delta);
+                        response.on_hover_and_drag_cursor(CursorIcon::Grabbing);
+                    }
                     Tool::Select => {
                         if response.drag_started() {
                             // Start at the press position, not where the drag threshold was crossed.
@@ -2581,6 +2592,37 @@ mod tests {
             width: 4.0,
         };
         (app, ctx)
+    }
+
+    #[test]
+    fn right_drag_pans_without_selecting() {
+        let (mut app, ctx) = drawing_app(Tool::Select);
+        app.documents[0].fit_when_shown = false;
+        app.documents[0].zoom = 10.0;
+        let start = pos2(400.0, 300.0);
+        let end = pos2(300.0, 220.0);
+        let right = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(start)]);
+        canvas_frame(&mut app, &ctx, vec![right(start, true)]);
+        canvas_frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerMoved(pos2(250.0, 180.0))],
+        );
+        canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(end)]);
+        canvas_frame(&mut app, &ctx, vec![right(end, false)]);
+        assert!(app.documents[0].selection.is_none());
+
+        // The pixel originally under the pointer should still be there.
+        canvas_frame(&mut app, &ctx, vec![button(end, true, Modifiers::NONE)]);
+        canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(start)]);
+        let selection = app.documents[0].selection.unwrap();
+        assert_eq!((selection.x, selection.y), (40, 30));
     }
 
     /// Checks that the shape just drawn floats (nothing drawn yet), then applies it.
