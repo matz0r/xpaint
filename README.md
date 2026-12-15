@@ -65,7 +65,7 @@ setting yet: install the new download once that way.
 
 - **Tabs** for working on several images at once
 - **Paste from clipboard** straight into a new image, which suits screenshots
-- **Select and crop**, rotate 90° clockwise
+- **Select and crop**, rotate 90° clockwise, or flip the image horizontally or vertically
 - **Drawing tools:** brush, arrow, rectangle, ellipse and text, with adjustable color, line width, font size and bold; rectangles and ellipses support an optional fill with its own color
 - **Shapes and text stay editable** until you move on. Move them with the mouse or arrow keys, change their color or size, or delete them.
 - **Undo / redo** for every edit
@@ -97,6 +97,18 @@ Images given on the command line each open in their own tab.
 | Ellipse          | E   | Hold Shift for a circle                                     |
 | Text             | T   | Click to place text, then type; Enter starts a new line     |
 
+### Move or duplicate part of an image
+
+Press **S** and drag a rectangle. Press **Ctrl+X** to cut the pixels out, leaving
+transparency, or **Ctrl+C** to copy them. Press **Ctrl+V** to paste over the
+selection. Drag the dashed box or use the arrow keys to position it. Hold Shift
+to move 10 pixels at a time.
+
+Click outside the box or press **Enter** or **Esc** to apply the paste. **Delete**
+discards it. Cut and paste are separate undo steps.
+
+### Moving shapes and text
+
 A shape or text you just made floats above the image until you commit it:
 
 - **Drag** it, or use the **arrow keys** (1 pixel; hold Shift for 10 pixels), to move it
@@ -115,6 +127,9 @@ Most shortcuts are the same as in paint.net.
 | Open image                 | Ctrl+O                   |
 | Save                       | Ctrl+S                   |
 | Save as                    | Ctrl+Shift+S             |
+| Cut selection              | Ctrl+X                   |
+| Copy selection or image    | Ctrl+C                   |
+| Paste into current image   | Ctrl+V                   |
 | New image from clipboard   | Ctrl+Alt+V               |
 | Undo                       | Ctrl+Z                   |
 | Redo                       | Ctrl+Y or Ctrl+Shift+Z   |

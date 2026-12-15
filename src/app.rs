@@ -9,13 +9,12 @@ use egui::{
 };
 
 use crate::clipboard;
-use crate::document::{Document, PixelRect};
+use crate::document::{Document, Flip, PixelRect, Tile, image_tiles};
 use crate::install;
 use crate::leoview;
 use crate::shapes::{self, Primitive, ShapeStyle};
 use crate::text::{self, RenderedText, TextStyle};
 use crate::update;
-#[cfg(test)]
 use image::RgbaImage;
 
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
@@ -36,6 +35,9 @@ const SAVE_ICON: ImageSource = egui::include_image!("../assets/icons/save.svg");
 const UNDO_ICON: ImageSource = egui::include_image!("../assets/icons/undo.svg");
 const REDO_ICON: ImageSource = egui::include_image!("../assets/icons/redo.svg");
 const CROP_ICON: ImageSource = egui::include_image!("../assets/icons/crop.svg");
+const FLIP_HORIZONTAL_ICON: ImageSource =
+    egui::include_image!("../assets/icons/flip-horizontal.svg");
+const FLIP_VERTICAL_ICON: ImageSource = egui::include_image!("../assets/icons/flip-vertical.svg");
 const ROTATE_ICON: ImageSource = egui::include_image!("../assets/icons/rotate.svg");
 const ABOUT_ICON: ImageSource = egui::include_image!("../assets/icons/about.svg");
 const FIT_ICON: ImageSource = egui::include_image!("../assets/icons/fit.svg");
@@ -58,7 +60,8 @@ const SAVE_AS_SHORTCUT: KeyboardShortcut =
 // Same shortcut paint.net uses for "Paste into New Image".
 const PASTE_NEW_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::V);
-// Same shortcut paint.net uses for "Zoom to Window".
+const CUT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::X);
+const PASTE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
 const COPY_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
 const FIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 // Same shortcut paint.net uses for "Actual Size".
@@ -234,6 +237,29 @@ impl Drawing {
     }
 }
 
+struct PendingPaste {
+    image: RgbaImage,
+    tiles: Vec<Tile>,
+    offset: Vec2,
+    grab: Option<Vec2>,
+}
+
+impl PendingPaste {
+    fn screen_rect(&self, canvas: Rect, zoom: f32) -> Rect {
+        let size = vec2(self.image.width() as f32, self.image.height() as f32);
+        Rect::from_min_size(canvas.min + self.offset * zoom, size * zoom)
+    }
+
+    fn apply(self, doc: &mut Document) {
+        doc.draw_overlay(
+            "Paste",
+            &self.image,
+            self.offset.x as i64,
+            self.offset.y as i64,
+        );
+    }
+}
+
 /// A finished shape. Like [`PendingText`], it floats above the image until it is
 /// applied, so it can still be moved and restyled.
 struct PendingShape {
@@ -376,6 +402,9 @@ pub struct XPaintApp {
     shape_style: ShapeStyle,
     drawing: Option<Drawing>,
     pending_shape: Option<PendingShape>,
+    pending_paste: Option<PendingPaste>,
+    /// Center of the visible canvas in image pixels, for pasting while zoomed in.
+    view_center: Option<Vec2>,
     show_about: bool,
     show_install_success: bool,
     /// Running from the installed copy: the only one that offers updates.
@@ -452,6 +481,8 @@ impl XPaintApp {
             shape_style: ShapeStyle::default(),
             drawing: None,
             pending_shape: None,
+            pending_paste: None,
+            view_center: None,
             show_about: false,
             show_install_success: false,
             update_eligible: false,
@@ -561,9 +592,13 @@ impl XPaintApp {
 
     /// Copies the selection (or the whole image) to the clipboard, including any
     /// floating shape or text, which is applied first.
-    fn copy(&mut self) {
+    fn copy_or_cut(&mut self, cut: bool) {
+        if cut && !self.has_selection() {
+            self.info("Select an area to cut first".into());
+            return;
+        }
         self.commit_floating();
-        let Some(doc) = self.documents.get(self.active) else {
+        let Some(doc) = self.documents.get_mut(self.active) else {
             return;
         };
         let image = doc.selected_image();
@@ -573,6 +608,10 @@ impl XPaintApp {
             "image"
         };
         match self.clipboard.write_image(&image) {
+            Ok(()) if cut => {
+                doc.clear_cut_selection();
+                self.info("Cut selection to the clipboard".into());
+            }
             Ok(()) => self.info(format!(
                 "Copied {what} ({} × {} px) to the clipboard",
                 image.width(),
@@ -580,6 +619,30 @@ impl XPaintApp {
             )),
             Err(e) => self.error(e),
         }
+    }
+
+    fn paste_into_image(&mut self, ctx: &egui::Context, image: RgbaImage) {
+        self.set_tool(Tool::Select);
+        let Some(doc) = self.documents.get_mut(self.active) else {
+            return;
+        };
+        self.drag_anchor = None;
+        let offset = match doc.selection.take() {
+            Some(sel) => vec2(sel.x as f32, sel.y as f32),
+            None => {
+                let canvas = vec2(doc.width() as f32, doc.height() as f32);
+                let size = vec2(image.width() as f32, image.height() as f32);
+                let center = self.view_center.unwrap_or(canvas * 0.5);
+                (center - size * 0.5).clamp(Vec2::ZERO, (canvas - size).max(Vec2::ZERO))
+            }
+        };
+        self.pending_paste = Some(PendingPaste {
+            tiles: image_tiles(ctx, "Paste", &image),
+            image,
+            offset: offset.floor(),
+            grab: None,
+        });
+        self.info("Pasted image".into());
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -606,15 +669,43 @@ impl XPaintApp {
         if ctx.input_mut(|i| i.consume_shortcut(&PASTE_NEW_SHORTCUT)) {
             self.new_from_clipboard();
         }
-        // eframe turns Ctrl+C into `Event::Copy` rather than a key press.
-        let copy = !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| {
-                let had_event = i.events.iter().any(|e| matches!(e, Event::Copy));
-                i.events.retain(|e| !matches!(e, Event::Copy));
-                i.consume_shortcut(&COPY_SHORTCUT) || had_event
+        // Consume Ctrl+Shift+X before Ctrl+X, since shortcuts allow extra Shift.
+        if ctx.input_mut(|i| i.consume_shortcut(&CROP_SHORTCUT)) {
+            self.crop();
+        }
+        if !self.is_typing() && !ctx.egui_wants_keyboard_input() && !self.documents.is_empty() {
+            // eframe usually translates these shortcuts into clipboard events.
+            let (cut, copy, paste, image) = ctx.input_mut(|i| {
+                let mut cut = i.consume_shortcut(&CUT_SHORTCUT);
+                let mut copy = i.consume_shortcut(&COPY_SHORTCUT);
+                let paste = i.consume_shortcut(&PASTE_SHORTCUT);
+                let mut image = None;
+                i.events.retain(|event| {
+                    match event {
+                        Event::Cut => cut = true,
+                        Event::Copy => copy = true,
+                        Event::PasteImage(data) => image = Some(data.clone()),
+                        _ => return true,
+                    }
+                    false
+                });
+                (cut, copy, paste, image)
             });
-        if copy {
-            self.copy();
+            if cut || copy {
+                self.copy_or_cut(cut);
+            }
+            if let Some(data) = image {
+                let image =
+                    RgbaImage::from_fn(data.width() as u32, data.height() as u32, |x, y| {
+                        image::Rgba(data[(x as usize, y as usize)].to_srgba_unmultiplied())
+                    });
+                self.paste_into_image(ctx, image);
+            } else if paste {
+                match clipboard::read_image() {
+                    Ok(image) => self.paste_into_image(ctx, image),
+                    Err(e) => self.error(e),
+                }
+            }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&FIT_SHORTCUT)) {
             self.fit_requested = true;
@@ -623,9 +714,6 @@ impl XPaintApp {
             && let Some(doc) = self.documents.get_mut(self.active)
         {
             doc.zoom = 1.0;
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&CROP_SHORTCUT)) {
-            self.crop();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&ROTATE_SHORTCUT)) {
             self.rotate();
@@ -728,11 +816,16 @@ impl XPaintApp {
         self.tool = tool;
     }
 
-    /// Applies floating text and shapes to the image. Called before anything else
+    /// Applies floating text, shapes and pasted pixels to the image. Called before anything else
     /// happens, so that they are only movable until the user does something else.
     fn commit_floating(&mut self) {
         self.commit_text();
         self.commit_shape();
+        if let Some(paste) = self.pending_paste.take()
+            && let Some(doc) = self.documents.get_mut(self.active)
+        {
+            paste.apply(doc);
+        }
     }
 
     /// Turns the shape just dragged into a floating, still movable one.
@@ -849,7 +942,7 @@ impl XPaintApp {
         self.pending_text.as_ref().is_some_and(|p| p.typing)
     }
 
-    /// Keys for floating text (when not typing) and shapes: nudge, remove or apply.
+    /// Nudge, remove or apply a floating edit when not typing.
     fn handle_floating_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -863,6 +956,10 @@ impl XPaintApp {
             let (dx, dy) = consume_nudge(ctx);
             shape.offset += vec2(dx as f32, dy as f32);
             "shape"
+        } else if let Some(paste) = self.pending_paste.as_mut().filter(|p| p.grab.is_none()) {
+            let (dx, dy) = consume_nudge(ctx);
+            paste.offset += vec2(dx as f32, dy as f32);
+            "pasted image"
         } else {
             return;
         };
@@ -870,8 +967,12 @@ impl XPaintApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
             self.pending_text = None;
             self.pending_shape = None;
+            self.pending_paste = None;
             self.info(format!("Removed {removed}"));
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        } else if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Escape)
+                || (self.pending_paste.is_some() && i.consume_key(Modifiers::NONE, Key::Enter))
+        }) {
             self.commit_floating();
         }
     }
@@ -902,8 +1003,13 @@ impl XPaintApp {
 
     // ---- UI sections ----
 
-    fn toolbar(&mut self, ui: &mut Ui) {
+    fn toolbar(&mut self, ui: &mut Ui, stacked: bool) {
         let rect = ui.max_rect();
+        let (mut actions, mut settings) = (rect, rect);
+        if stacked {
+            actions.max.y = rect.center().y - 2.0;
+            settings.min.y = rect.center().y + 2.0;
+        }
 
         // A thin accent line along the top edge separates the toolbar from the window's
         // title bar, which in a dark theme can have the same color.
@@ -918,17 +1024,21 @@ impl XPaintApp {
         // Left: branding and the file actions.
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(rect)
+                .max_rect(actions)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.add(
-                    egui::Image::from_texture(&self.logo)
-                        .fit_to_exact_size(Vec2::splat(24.0 * icon_scale(ui)))
-                        .corner_radius(5.0 * icon_scale(ui)),
-                );
-                ui.label(RichText::new("xpaint").strong().size(15.0));
-                ui.add_space(4.0);
-                ui.separator();
+                if actions.width() < (11.0 * ICON_BUTTON.x + 24.0) * icon_scale(ui) + 220.0 {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                } else {
+                    ui.add(
+                        egui::Image::from_texture(&self.logo)
+                            .fit_to_exact_size(Vec2::splat(24.0 * icon_scale(ui)))
+                            .corner_radius(5.0 * icon_scale(ui)),
+                    );
+                    ui.label(RichText::new("xpaint").strong().size(15.0));
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
                 let shortcut = |s| ui.ctx().format_shortcut(s);
                 let open_tip = format!("Open image… ({})", shortcut(&OPEN_SHORTCUT));
                 let paste_tip = format!(
@@ -975,7 +1085,7 @@ impl XPaintApp {
                 ui.separator();
 
                 if icon_button(ui, COPY_ICON, has_image, &copy_tip).clicked() {
-                    self.copy();
+                    self.copy_or_cut(false);
                 }
                 let can_crop = self.has_selection();
                 let crop_tip = if can_crop {
@@ -989,13 +1099,30 @@ impl XPaintApp {
                 if icon_button(ui, ROTATE_ICON, has_image, &rotate_tip).clicked() {
                     self.rotate();
                 }
+                for (direction, icon, tip) in [
+                    (Flip::Horizontal, FLIP_HORIZONTAL_ICON, "Flip image horizontally (left ↔ right)"),
+                    (Flip::Vertical, FLIP_VERTICAL_ICON, "Flip image vertically (top ↔ bottom)"),
+                ] {
+                    if icon_button(ui, icon, has_image, tip).clicked() {
+                        self.commit_floating();
+                        if let Some(doc) = self.documents.get_mut(self.active) {
+                            doc.flip(direction);
+                            let axis = match direction {
+                                Flip::Horizontal => "horizontally",
+                                Flip::Vertical => "vertically",
+                            };
+                            let message = format!("Flipped {} {axis}", doc.name);
+                            self.info(message);
+                        }
+                    }
+                }
             },
         );
 
         // Right: theme, Open in LeoView, Settings, About.
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(rect)
+                .max_rect(settings)
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 if icon_button(ui, ABOUT_ICON, true, "About xpaint").clicked() {
@@ -1307,7 +1434,13 @@ impl XPaintApp {
             ui.label(RichText::new(self.tool.name()).strong());
             ui.separator();
             let hint = match self.tool {
-                Tool::Select => "Drag over the image to select an area · Esc to deselect",
+                Tool::Select if self.pending_paste.is_some() => {
+                    "Drag or use arrow keys to move · Enter or Esc to apply · Del to remove"
+                }
+                Tool::Select if self.has_selection() => {
+                    "Ctrl+X to cut · Ctrl+C to copy · Ctrl+V to paste · Esc to deselect"
+                }
+                Tool::Select => "Drag over the image to select an area · Ctrl+V to paste",
                 Tool::Brush | Tool::Arrow | Tool::Rectangle | Tool::Ellipse => {
                     let style = &mut self.shape_style;
                     ui.label("Width");
@@ -1597,6 +1730,8 @@ impl XPaintApp {
         let mut text_click = None;
         let drawing = &mut self.drawing;
         let pending_shape = &mut self.pending_shape;
+        let paste = &mut self.pending_paste;
+        let mut apply_paste = false;
         let shape_style = self.shape_style;
         let checkerboard = self.checkerboard.id();
         let mut finish_drawing = false;
@@ -1619,6 +1754,8 @@ impl XPaintApp {
                     ui.allocate_exact_size(image_size.max(available), Sense::click_and_drag());
                 let rect = Rect::from_center_size(outer.center(), image_size);
 
+                self.view_center =
+                    Some((rect.intersect(ui.clip_rect()).center() - rect.min) / doc.zoom);
                 let to_image = |pos: Pos2| {
                     (
                         (pos.x - rect.min.x) / doc.zoom,
@@ -1635,6 +1772,37 @@ impl XPaintApp {
                         };
                         ui.scroll_with_delta(delta);
                         response.on_hover_and_drag_cursor(CursorIcon::Grabbing);
+                    }
+                    Tool::Select if let Some(p) = paste.as_mut() => {
+                        let bounds = p.screen_rect(rect, doc.zoom);
+                        if response.drag_started()
+                            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                        {
+                            if bounds.contains(origin) {
+                                p.grab = Some((origin - bounds.min) / doc.zoom);
+                            } else {
+                                apply_paste = true;
+                                *drag_anchor = Some(to_image(origin));
+                            }
+                        }
+                        if let (Some(grab), Some(pos)) = (p.grab, response.interact_pointer_pos()) {
+                            p.offset = ((pos - rect.min) / doc.zoom - grab).round();
+                        }
+                        if response.drag_stopped() {
+                            p.grab = None;
+                        }
+                        if response.clicked()
+                            && response
+                                .interact_pointer_pos()
+                                .is_some_and(|pos| !bounds.contains(pos))
+                        {
+                            apply_paste = true;
+                        }
+                        if p.grab.is_some() {
+                            response.on_hover_and_drag_cursor(CursorIcon::Grabbing);
+                        } else if response.hover_pos().is_some_and(|pos| bounds.contains(pos)) {
+                            response.on_hover_cursor(CursorIcon::Move);
+                        }
                     }
                     Tool::Select => {
                         if response.drag_started() {
@@ -1824,15 +1992,27 @@ impl XPaintApp {
                 let painter = ui.painter();
                 painter.add(shadow.as_shape(rect, CornerRadius::ZERO));
                 paint_checkerboard(painter, rect, checkerboard);
-                for (tile, texture_id) in &tiles {
-                    let min = rect.min + vec2(tile.x as f32, tile.y as f32) * doc.zoom;
-                    let size = vec2(tile.width as f32, tile.height as f32) * doc.zoom;
-                    painter.image(
-                        *texture_id,
-                        Rect::from_min_size(min, size),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                let paint_tile =
+                    |painter: &egui::Painter, origin: Pos2, tile: PixelRect, texture_id| {
+                        let min = origin + vec2(tile.x as f32, tile.y as f32) * doc.zoom;
+                        let size = vec2(tile.width as f32, tile.height as f32) * doc.zoom;
+                        painter.image(
+                            texture_id,
+                            Rect::from_min_size(min, size),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    };
+                for &(tile, texture_id) in &tiles {
+                    paint_tile(painter, rect.min, tile, texture_id);
+                }
+                if let Some(p) = paste.as_ref() {
+                    let bounds = p.screen_rect(rect, doc.zoom);
+                    let clipped = painter.with_clip_rect(rect);
+                    for tile in &p.tiles {
+                        paint_tile(&clipped, bounds.min, tile.rect, tile.texture.id());
+                    }
+                    paint_dashed_rect(painter, bounds);
                 }
                 if let Some(sel) = doc.selection {
                     let min = rect.min + vec2(sel.x as f32, sel.y as f32) * doc.zoom;
@@ -1855,6 +2035,11 @@ impl XPaintApp {
                     paint_shape_preview(ui, rect, doc.zoom, &primitives, &shape_style);
                 }
             });
+
+        if apply_paste && let Some(p) = paste.take() {
+            p.apply(doc);
+            ui.ctx().request_repaint();
+        }
 
         // Starting a new shape applies the previous one first.
         if commit_previous_shape {
@@ -1911,10 +2096,21 @@ impl eframe::App for XPaintApp {
         let scale = self.icon_size.scale();
         let panel = Frame::side_top_panel(&style);
 
+        // Leave room for both button groups and the optional update prompt.
+        let update_width = if self.updating || self.update.offered().is_some() {
+            160.0
+        } else {
+            0.0
+        };
+        // Eleven actions, up to six utility buttons, and the logo scale with the
+        // icon setting. The label, separators, spacing and margins stay fixed.
+        let icon_width = (17.0 * ICON_BUTTON.x + 24.0) * scale;
+        let stacked = ui.available_width() < icon_width + 330.0 + update_width;
+        let rows = if stacked { 2.0 } else { 1.0 };
         egui::Panel::top("toolbar")
             .frame(panel.inner_margin(Margin::symmetric(12, 8)))
-            .exact_size(TOOLBAR_HEIGHT * scale)
-            .show(ui, |ui| self.toolbar(ui));
+            .exact_size(TOOLBAR_HEIGHT * scale * rows)
+            .show(ui, |ui| self.toolbar(ui, stacked));
         egui::Panel::top("tool_options")
             .frame(panel.inner_margin(Margin::symmetric(12, 4)))
             .exact_size(36.0)
@@ -2592,6 +2788,123 @@ mod tests {
             width: 4.0,
         };
         (app, ctx)
+    }
+
+    #[test]
+    fn cut_or_copy_then_drag_paste_in_the_current_image() {
+        for cut in [false, true] {
+            let (mut app, ctx) = drawing_app(Tool::Select);
+            app.clipboard.capture = Some(Ok(RgbaImage::default()));
+            let red = image::Rgba([255, 0, 0, 255]);
+            app.documents[0].image.put_pixel(12, 14, red);
+            let original = app.documents[0].image.clone();
+            drag(
+                &mut app,
+                &ctx,
+                pos2(10.0, 10.0),
+                pos2(30.0, 20.0),
+                Modifiers::NONE,
+            );
+            let event = if cut { Event::Cut } else { Event::Copy };
+            canvas_frame(&mut app, &ctx, vec![event]);
+            let pixels = app.clipboard.capture.take().unwrap().unwrap();
+            assert_eq!(pixels.dimensions(), (20, 10));
+            assert_eq!(pixels[(2, 4)], red);
+            let source = if cut { image::Rgba([0; 4]) } else { red };
+            assert_eq!(app.documents[0].image[(12, 14)], source);
+            assert_eq!(app.documents[0].image[(30, 20)], original[(30, 20)]);
+
+            let data = ColorImage::from_rgba_unmultiplied([20, 10], pixels.as_raw());
+            canvas_frame(&mut app, &ctx, vec![Event::PasteImage(Arc::new(data))]);
+            drag(
+                &mut app,
+                &ctx,
+                pos2(15.0, 15.0),
+                pos2(85.0, 55.0),
+                Modifiers::NONE,
+            );
+            canvas_frame(&mut app, &ctx, vec![key(Key::ArrowRight, true)]);
+            assert_eq!(app.pending_paste.as_ref().unwrap().offset, vec2(81.0, 50.0));
+            assert_eq!(app.documents.len(), 1);
+            assert_ne!(app.documents[0].image[(83, 54)], red);
+            canvas_frame(&mut app, &ctx, vec![key(Key::Enter, true)]);
+            assert!(app.pending_paste.is_none());
+            let doc = &mut app.documents[0];
+            assert_eq!(doc.image[(83, 54)], red);
+            assert_eq!(doc.image[(12, 14)], source);
+            assert_eq!(doc.undo(), Some("Paste"));
+            if cut {
+                assert_eq!(doc.undo(), Some("Cut"));
+            }
+            assert_eq!(doc.image, original);
+        }
+    }
+
+    #[test]
+    fn failed_cut_and_discarded_paste_leave_pixels_unchanged() {
+        let (mut app, ctx) = drawing_app(Tool::Select);
+        app.clipboard.capture = Some(Err("Clipboard unavailable".into()));
+        app.documents[0].select_between((10.0, 10.0), (30.0, 20.0));
+        let original = app.documents[0].image.clone();
+        frame(&mut app, &ctx, vec![Event::Cut]);
+        assert!(app.status.is_error);
+        assert!(app.has_selection());
+        app.paste_into_image(
+            &ctx,
+            RgbaImage::from_pixel(20, 10, image::Rgba([0, 0, 0, 255])),
+        );
+        frame(&mut app, &ctx, vec![key(Key::Delete, true)]);
+        assert!(app.pending_paste.is_none());
+        assert_eq!(app.documents[0].image, original);
+        assert_eq!(app.documents[0].undo_label(), None);
+    }
+
+    #[test]
+    fn paste_at_zoom_uses_visible_center_and_click_outside_applies_it() {
+        let (mut app, ctx) = drawing_app(Tool::Select);
+        app.documents[0].fit_when_shown = false;
+        app.documents[0].zoom = 10.0;
+        canvas_frame(&mut app, &ctx, vec![]);
+        let red = image::Rgba([255, 0, 0, 255]);
+        app.paste_into_image(&ctx, RgbaImage::from_pixel(10, 10, red));
+        assert_eq!(app.pending_paste.as_ref().unwrap().offset, vec2(35.0, 25.0));
+        drag(
+            &mut app,
+            &ctx,
+            pos2(150.0, 50.0),
+            pos2(200.0, 70.0),
+            Modifiers::NONE,
+        );
+        assert_eq!(app.pending_paste.as_ref().unwrap().offset, vec2(40.0, 27.0));
+        let outside = pos2(50.0, 50.0);
+        canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(outside)]);
+        for pressed in [true, false] {
+            canvas_frame(
+                &mut app,
+                &ctx,
+                vec![button(outside, pressed, Modifiers::NONE)],
+            );
+        }
+        assert!(app.pending_paste.is_none());
+        assert_eq!(app.documents[0].image[(40, 27)], red);
+        assert_ne!(app.documents[0].image[(39, 27)], red);
+    }
+
+    #[test]
+    fn crop_shortcut_does_not_cut() {
+        let (mut app, ctx) = drawing_app(Tool::Select);
+        app.clipboard.capture = Some(Ok(RgbaImage::default()));
+        app.documents[0].select_between((10.0, 10.0), (30.0, 20.0));
+        let crop = Event::Key {
+            key: Key::X,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        };
+        frame(&mut app, &ctx, vec![crop]);
+        assert_eq!(app.documents[0].image.dimensions(), (20, 10));
+        assert_eq!(app.clipboard.capture.unwrap().unwrap().dimensions(), (0, 0));
     }
 
     #[test]

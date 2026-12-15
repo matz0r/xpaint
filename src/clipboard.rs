@@ -25,10 +25,19 @@ pub fn read_image() -> Result<RgbaImage, String> {
 #[derive(Default)]
 pub struct Writer {
     clipboard: Option<arboard::Clipboard>,
+    #[cfg(test)]
+    pub capture: Option<Result<RgbaImage, String>>,
 }
 
 impl Writer {
     pub fn write_image(&mut self, image: &RgbaImage) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(capture) = self.capture.as_mut() {
+            return capture
+                .as_mut()
+                .map(|pixels| *pixels = image.clone())
+                .map_err(|e| e.clone());
+        }
         let clipboard = match &mut self.clipboard {
             Some(clipboard) => clipboard,
             None => self.clipboard.insert(

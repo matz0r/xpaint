@@ -6,6 +6,21 @@ use image::{ImageFormat, RgbImage, RgbaImage};
 
 const JPEG_QUALITY: u8 = 92;
 
+#[derive(Clone, Copy)]
+pub enum Flip {
+    Horizontal,
+    Vertical,
+}
+
+impl Flip {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Flip horizontally",
+            Self::Vertical => "Flip vertically",
+        }
+    }
+}
+
 /// A rectangle in image pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelRect {
@@ -148,6 +163,17 @@ impl Document {
         }
     }
 
+    /// Keep the selection as the destination for a subsequent paste.
+    pub fn clear_cut_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        self.record("Cut");
+        for y in sel.y..sel.y + sel.height {
+            let start = ((y as usize * self.width() as usize) + sel.x as usize) * 4;
+            self.image.as_mut()[start..start + sel.width as usize * 4].fill(0);
+        }
+        self.texture = None;
+    }
+
     /// Crops the image to the current selection and clears it.
     pub fn crop_to_selection(&mut self) {
         let Some(sel) = self.selection else {
@@ -165,6 +191,17 @@ impl Document {
         self.record("Rotate");
         self.selection = None;
         self.image = image::imageops::rotate90(&self.image);
+        self.texture = None;
+    }
+
+    /// Mirrors the whole image, including pixels outside the selection.
+    pub fn flip(&mut self, direction: Flip) {
+        self.record(direction.label());
+        self.selection = None;
+        match direction {
+            Flip::Horizontal => image::imageops::flip_horizontal_in_place(&mut self.image),
+            Flip::Vertical => image::imageops::flip_vertical_in_place(&mut self.image),
+        }
         self.texture = None;
     }
 
@@ -232,11 +269,14 @@ impl Document {
     /// Each tile is at most the GPU's maximum texture side in either dimension,
     /// so arbitrarily large images can be shown.
     pub fn texture(&mut self, ctx: &egui::Context) -> &[Tile] {
-        self.texture.get_or_insert_with(|| {
-            let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-            upload_tiles(ctx, &self.name, &self.image, max_side)
-        })
+        self.texture
+            .get_or_insert_with(|| image_tiles(ctx, &self.name, &self.image))
     }
+}
+
+pub fn image_tiles(ctx: &egui::Context, name: &str, image: &RgbaImage) -> Vec<Tile> {
+    let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+    upload_tiles(ctx, name, image, max_side)
 }
 
 fn upload_tiles(ctx: &egui::Context, name: &str, image: &RgbaImage, max_side: u32) -> Vec<Tile> {
@@ -397,6 +437,32 @@ mod tests {
         assert_eq!(d.undo(), Some("Rotate"));
         assert_eq!(d.image, before);
         assert!(d.selection.is_some(), "undo restores the selection");
+    }
+
+    #[test]
+    fn flips_mirror_the_whole_image_and_support_undo_redo() {
+        for direction in [Flip::Horizontal, Flip::Vertical] {
+            let mut d = doc(5, 3);
+            d.select_between((1.0, 0.0), (3.0, 2.0));
+            let selection = d.selection;
+            let before = d.image.clone();
+            d.flip(direction);
+            assert_eq!(d.selection, None);
+            assert_eq!(d.image.dimensions(), before.dimensions());
+            for (x, y, pixel) in d.image.enumerate_pixels() {
+                let source = match direction {
+                    Flip::Horizontal => (4 - x, y),
+                    Flip::Vertical => (x, 2 - y),
+                };
+                assert_eq!(pixel, &before[source]);
+            }
+            let flipped = d.image.clone();
+            assert_eq!(d.undo(), Some(direction.label()));
+            assert_eq!(d.image, before);
+            assert_eq!(d.selection, selection);
+            assert_eq!(d.redo(), Some(direction.label()));
+            assert_eq!(d.image, flipped);
+        }
     }
 
     #[test]
