@@ -124,12 +124,13 @@ Most shortcuts are the same as in paint.net.
 
 | Action                     | Shortcut                 |
 |----------------------------|--------------------------|
+| New blank image            | Ctrl+N                   |
 | Open image                 | Ctrl+O                   |
 | Save                       | Ctrl+S                   |
 | Save as                    | Ctrl+Shift+S             |
 | Cut selection              | Ctrl+X                   |
 | Copy selection or image    | Ctrl+C                   |
-| Paste into current image   | Ctrl+V                   |
+| Paste into current image, or open one if none is open | Ctrl+V |
 | New image from clipboard   | Ctrl+Alt+V               |
 | Undo                       | Ctrl+Z                   |
 | Redo                       | Ctrl+Y or Ctrl+Shift+Z   |
