@@ -2,3 +2,7 @@
 # redistributable installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Share intermediate artifacts across sibling projects, keeping executables local.
+[build]
+build-dir = "../.cargo-build"
